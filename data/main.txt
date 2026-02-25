@@ -1,0 +1,362 @@
+
+#include <HardwareSerial.h>
+#include <Arduino.h>
+#include <iostream>
+#include <regex>
+#include <vector>
+#include <WiFi.h>
+#include <AsyncTCP.h>
+#include <ESPAsyncWebServer.h>
+#include <Arduino_JSON.h>
+#include <LittleFS.h>
+#include <WiFiUdp.h>
+
+#define RADAR_RX_PIN 16  // RX pin on ESP32 33
+#define RADAR_TX_PIN 17  // TX pin on ESP32 32
+#define OT2_PIN 27
+#define BUFFER_SIZE 256  // Define a buffer size
+#define LED_ADDR 2
+
+void enter();
+void leave();
+void sendUDPPacket(const String& json);
+
+
+const char* ssid = "Vodafone-F4E3"; //"DIE-MASCHINE 6788";
+const char* password = "rCdghUpNcNgN3UmT"; //"12345678";
+
+const char* govee_ip = "192.168.0.111";
+const int govee_port = 4003;
+
+
+AsyncWebServer server(80);
+AsyncEventSource events("/events");
+WiFiUDP udp;
+
+char incomingBuffer[BUFFER_SIZE];  // Buffer to store incoming data
+
+int DETECTION_RANGE = 250;
+
+int bufferIndex = 0;               // Index to keep track of buffer position
+
+bool lastDetection = false;
+bool checkIfInRange(int detected) {
+  if (detected < DETECTION_RANGE && detected > 0) {
+    if (!lastDetection) {
+      Serial.println("ENTER");
+      digitalWrite(LED_ADDR, HIGH);
+      lastDetection = true;
+      enter();
+
+      /*
+      String query = R"({
+        "msg": {
+          "cmd": "devStatus",
+          "data": {}
+        }
+      })";
+
+      sendUDPPacket(query);
+
+      unsigned long start = millis();
+      while (millis() - start < 2000) {
+        int packetSize = udp.parsePacket();
+        if (packetSize) {
+          char buffer[512];
+          int len = udp.read(buffer, sizeof(buffer) - 1);
+          if (len > 0) buffer[len] = '\0';
+          Serial.print("Received: ");
+          Serial.println(buffer);
+        }
+      }
+        */
+    }
+    return true;
+  } else if(detected >= DETECTION_RANGE || detected < 0) {
+    if (lastDetection) {
+      Serial.println("LEAVE");
+      digitalWrite(LED_ADDR, LOW);
+      lastDetection = false;
+      leave();
+      /*
+
+      String query = R"({
+        "msg": {
+          "cmd": "devStatus",
+          "data": {}
+        }
+      })";
+
+      sendUDPPacket(query);
+      unsigned long start = millis();
+      while (millis() - start < 2000) {
+        int packetSize = udp.parsePacket();
+        if (packetSize) {
+          char buffer[512];
+          int len = udp.read(buffer, sizeof(buffer) - 1);
+          if (len > 0) buffer[len] = '\0';
+          Serial.print("Received: ");
+          Serial.println(buffer);
+        }
+      }
+      */
+    }
+    
+    return false;
+  }
+
+  return false;
+}
+
+std::string convertToString(char* a, int size)
+{
+    int i;
+    std::string s = "";
+    for (i = 0; i < size; i++) {
+        s = s + a[i];
+    }
+    return s;
+}
+
+int16_t processDetection(char* buffer) {
+
+  std::string range = convertToString(buffer, BUFFER_SIZE);
+  std::string off = "OFF";
+
+
+
+  if (range.find(off) != std::string::npos) {
+    return 0;
+  }
+
+  std::regex numberRegex(R"(\d+)");
+  std::sregex_iterator it(range.begin(), range.end(), numberRegex);
+  std::sregex_iterator end;
+  std::vector<int> numbers;
+
+  while (it != end) {
+    numbers.push_back(stoi(it->str()));
+    ++it;
+  }
+
+  for (int n : numbers) {
+    return n;
+  }
+  return -1;
+
+}
+
+void initLittleFS() {
+  if (!LittleFS.begin()) {
+    Serial.println("An error has occurred while mounting LittleFS");
+  }
+  Serial.println("LittleFS mounted successfully");
+}
+
+void initWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.println("");
+  Serial.print("Connecting to WiFi...");
+  int wifiCounter = 0;
+  while (WiFi.status() != WL_CONNECTED) {
+    if (wifiCounter > 10) {
+      WiFi.disconnect();
+      WiFi.begin(ssid, password);
+      wifiCounter = 0;
+    }
+    Serial.print(".");
+    delay(500);
+    wifiCounter++;
+  }
+  Serial.println("");
+  Serial.print("Own IP: ");
+  Serial.println(WiFi.localIP());
+
+  udp.begin(4003);
+}
+
+int readSensor() {
+  bool continueReadingBytes = true;
+  while (Serial2.available() && continueReadingBytes) {
+    char incomingByte = Serial2.read();  // Read a byte
+
+    if (incomingByte == '\n') {          // If newline character is detected, terminate the string and process the message
+      incomingBuffer[bufferIndex] = '\0';
+      //onReceiveFinished(String(incomingBuffer));
+      int distance = processDetection(incomingBuffer);
+      bool detected = checkIfInRange(distance);
+      //events.send(detected ? "true" : "false", "detection", millis());
+      //events.send(std::to_string(distance).c_str(), "range", millis());
+      //Serial.println(incomingBuffer);
+      bufferIndex = 0;  // Reset buffer index for the next message
+      continueReadingBytes = false;
+    } else {  // Add the byte to the buffer if there's space
+      if (bufferIndex < BUFFER_SIZE - 1) {
+        incomingBuffer[bufferIndex++] = incomingByte;
+      }
+    }
+  }
+
+  return processDetection(incomingBuffer);
+}
+
+void setupServer() {
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->send(LittleFS, "/index.html", "text/html");
+  });
+
+  server.serveStatic("/", LittleFS, "/");
+
+  server.on("/setRange", HTTP_GET, [](AsyncWebServerRequest *request){
+    DETECTION_RANGE = readSensor();
+  });
+
+  events.onConnect([](AsyncEventSourceClient *client){
+    if(client->lastId()){
+      Serial.printf("Client reconnected! Last message ID that it got is: %u\n", client->lastId());
+    }
+    // send event with message "hello!", id current millis
+    // and set reconnect delay to 1 second
+    client->send("hello!", NULL, millis(), 10000);
+  });
+
+  server.addHandler(&events);
+
+  server.begin();
+}
+
+void sendUDPPacket(const String& json) {
+  udp.beginPacket(govee_ip, govee_port);
+  udp.print(json);
+  udp.endPacket();
+}
+void enter() {
+  /*
+  String turnOn = R"({
+    "msg": {
+      "cmd": "turn",
+      "data": {
+        "value": 1
+      }
+    }
+  })";
+  String brightness = R"({
+    "msg": {
+      "cmd": "brightness",
+      "data": {
+        "value": 100
+      }
+    }
+  })";
+  String colorGreen = R"({
+    "msg": {
+      "cmd": "colorwc",
+      "data": {
+        "color": {
+          "r": 0,
+          "g": 255,
+          "b": 0
+        },
+        "colorTemInKelvin": 0
+      }
+    }
+  })";
+
+  sendUDPPacket(turnOn);
+  delay(300);
+  sendUDPPacket(brightness);
+  delay(300);
+  sendUDPPacket(colorGreen);
+  */
+}
+void leave() {
+  /*
+  String colorRed = R"({
+    "msg": {
+      "cmd": "colorwc",
+      "data": {
+        "color": {
+          "r": 255,
+          "g": 0,
+          "b": 0
+        },
+        "colorTemInKelvin": 0
+      }
+    }
+  })";
+  String turnOff = R"({
+    "msg": {
+      "cmd": "turn",
+      "data": {
+        "value": 0
+      }
+    }
+  })";
+  sendUDPPacket(turnOff);
+  */
+
+}
+
+void setup() {
+  //pinMode(OT2_PIN, INPUT);
+  pinMode(LED_ADDR, OUTPUT);
+  Serial.begin(115200);                                          
+  Serial2.begin(115200, SERIAL_8N1, RADAR_RX_PIN, RADAR_TX_PIN);  
+  delay(200);                                           
+  Serial.println("Starting...");
+  Serial2.println("test");
+
+  //initLittleFS();
+  //initWiFi();
+  //setupServer();
+}
+
+int lastSend = 0;
+void sendData(int distance, bool detected) {
+
+  if (millis() - lastSend > 1000) {
+    events.send(detected ? "true" : "false", "detection", millis());
+    events.send(std::to_string(distance).c_str(), "range", millis());
+
+    lastSend = millis();
+  }
+}
+
+bool startReading = true;
+void loop() {  // Check if data is available on Serial2
+
+  /*
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Lost connection");
+    initWiFi();
+  }*/
+
+  startReading = true;
+  if (Serial2.available()) {
+    //Serial.println(Serial2.available());
+    while (Serial2.available() && startReading) {
+      char incomingByte = Serial2.read();  // Read a byte
+
+      if (incomingByte == '\n') {          // If newline character is detected, terminate the string and process the message
+        incomingBuffer[bufferIndex] = '\0';
+        
+        Serial.println(incomingBuffer);
+        
+        int distance = processDetection(incomingBuffer);
+        Serial.printf("Distance: %i\n", distance);
+        bool detected = checkIfInRange(distance);
+        
+        //sendData(distance, detected);
+
+        //Serial.println(incomingBuffer);
+        bufferIndex = 0;  // Reset buffer index for the next message
+        startReading = false;
+      } else {  // Add the byte to the buffer if there's space
+        if (bufferIndex < BUFFER_SIZE - 1) {
+          incomingBuffer[bufferIndex++] = incomingByte;
+        }
+      }
+    }
+  }
+}
